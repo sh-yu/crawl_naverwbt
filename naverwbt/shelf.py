@@ -5,11 +5,10 @@ from .naver import CrawlError
 
 
 class Shelf:
-    def __init__(self, parent, library, preferred, open_episode, sync):
+    def __init__(self, parent, library, preferred, open_episode):
         self.library = library
         self.preferred = preferred
         self.open_episode = open_episode
-        self.sync = sync
         self.works = []
         self.window = tk.Toplevel(parent)
         self.window.title("보관함")
@@ -22,10 +21,8 @@ class Shelf:
         content.rowconfigure(1, weight=1)
         ttk.Label(content, text="작품").grid(row=0, column=0, padx=(0, 8))
         self.work = ttk.Combobox(content, state="readonly")
-        self.work.grid(row=0, column=1, sticky="ew")
+        self.work.grid(row=0, column=1, columnspan=2, sticky="ew")
         self.work.bind("<<ComboboxSelected>>", lambda _: self.list_episodes())
-        self.sync_button = ttk.Button(content, text="DB 동기화", command=self.start_sync)
-        self.sync_button.grid(row=0, column=2, padx=(8, 0))
 
         list_frame = ttk.Frame(content)
         list_frame.grid(row=1, column=0, columnspan=3, sticky="nsew", pady=8)
@@ -77,7 +74,7 @@ class Shelf:
         self.episodes.delete(*self.episodes.get_children())
         work = self.current()
         if work is None:
-            self.status.set("저장된 작품이 없습니다. 기존 폴더는 DB 동기화로 가져오세요.")
+            self.status.set("저장된 작품이 없습니다. 기존 DB는 보관함 관리에서 불러올 수 있습니다.")
             self.update_open_button()
             return
         try:
@@ -110,18 +107,3 @@ class Shelf:
         work = self.current()
         if selected and work:
             self.open_episode(work["folder"], work["name"], int(selected[0]), self.preferred)
-
-    def start_sync(self):
-        if self.sync(self.finish_sync):
-            self.sync_button.configure(state="disabled")
-            self.status.set("DB 동기화 중…")
-
-    def finish_sync(self, total, error):
-        if not self.window.winfo_exists():
-            return
-        self.sync_button.configure(state="normal")
-        if total is None:
-            self.status.set(error)
-        else:
-            self.refresh()
-            self.status.set(f"작품 {total}개 동기화 완료" + (f" · {error}" if error else ""))

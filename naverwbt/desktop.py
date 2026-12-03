@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import tkinter as tk
+import webbrowser
 from collections import Counter
 from pathlib import Path
 from queue import Empty, Queue
@@ -11,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 import requests
 
 from . import __version__
+from . import updater
 from .export import episode_range
 from .library import Library
 from .naver import CrawlError, Naver, parse_source
@@ -44,6 +46,7 @@ class Desktop:
         self.busy = False
         self.saving = False
         self.close_requested = False
+        self.closed = False
         self.stop = Event()
         self.messages = Queue()
         self.errors = []
@@ -61,6 +64,10 @@ class Desktop:
         root.geometry("760x520")
         root.minsize(620, 400)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        if os.name == "nt":
+            icon = Path(__file__).with_name("app.ico")
+            if icon.is_file():
+                root.iconbitmap(default=str(icon))
         style = ttk.Style(root)
         if "vista" in style.theme_names():
             style.theme_use("vista")
@@ -78,6 +85,7 @@ class Desktop:
             self.status.set(str(exc))
 
     def build(self):
+        self.build_menu()
         content = ttk.Frame(self.root, padding=12)
         content.pack(fill="both", expand=True)
         content.columnconfigure(0, weight=1)
@@ -151,33 +159,40 @@ class Desktop:
         self.first = self.bound(self.bounds, "시작")
         self.last = self.bound(self.bounds, "끝")
         self.format_control = ttk.Combobox(options, textvariable=self.format, values=("JPG", "ZIP"), width=5)
+        self.save_button = ttk.Button(options, text="저장", command=self.save)
+        self.save_button.pack(side="right", padx=(10, 0))
         self.format_control.pack(side="right")
         self.format_control.bind("<<ComboboxSelected>>", lambda _: self.refresh())
         ttk.Label(options, text="형식").pack(side="right", padx=8)
 
-        destination = ttk.Frame(content)
-        destination.grid(row=5, column=0, sticky="ew", pady=(7, 6))
-        destination.columnconfigure(1, weight=1)
-        ttk.Label(destination, text="저장 폴더").grid(row=0, column=0, padx=(0, 8))
-        self.path_control = ttk.Entry(destination, textvariable=self.folder)
-        self.path_control.grid(row=0, column=1, sticky="ew")
-        self.browse = ttk.Button(destination, text="찾아보기", command=self.choose_folder)
-        self.browse.grid(row=0, column=2, padx=6)
-        self.save_button = ttk.Button(destination, text="저장", command=self.save)
-        self.save_button.grid(row=0, column=3)
-
+        ttk.Separator(content).grid(row=5, column=0, sticky="ew", pady=(10, 7))
         footer = ttk.Frame(content)
         footer.grid(row=6, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
         self.progress = ttk.Progressbar(footer, maximum=100, length=110)
         self.progress.grid(row=0, column=1, padx=(8, 0))
         ttk.Label(footer, textvariable=self.status, width=1).grid(row=0, column=0, sticky="ew")
-        self.details = ttk.Button(footer, text="실패 내역", command=self.show_errors)
-        self.details.grid(row=0, column=2, padx=(6, 0))
-        self.resume_button = ttk.Button(footer, text="이어 저장", command=lambda: self.save(resume=True))
-        self.resume_button.grid(row=0, column=3, padx=(6, 0))
-        self.stop_button = ttk.Button(footer, text="저장 중지", command=self.stop_saving)
-        self.stop_button.grid(row=0, column=4, padx=(6, 0))
+
+    def build_menu(self):
+        menu = tk.Menu(self.root)
+        self.menu_items = {}
+        for heading, commands in (
+            ("저장", (("folder", "저장 폴더 변경…", self.choose_folder),
+                    ("resume", "이어 저장", lambda: self.save(resume=True)),
+                    ("stop", "작업 중지", self.stop_saving),
+                    ("errors", "실패 내역", self.show_errors))),
+            ("보관함 관리", (("import", "DB 불러오기…", self.import_database),
+                        ("sync", "DB 동기화", self.sync_library),
+                        ("zip", "기존 JPG를 ZIP으로 정리…", self.package_jpgs))),
+            ("도움말", (("update", "업데이트 확인…", self.check_update),
+                     ("history", "GitHub 버전 내역", lambda: webbrowser.open(updater.RELEASES)))),
+        ):
+            group = tk.Menu(menu, tearoff=False)
+            for key, label, action in commands:
+                group.add_command(label=label, command=action)
+                self.menu_items[key] = group, group.index("end")
+            menu.add_cascade(label=heading, menu=group)
+        self.root.configure(menu=menu)
 
     @staticmethod
     def bound(parent, text):
@@ -195,7 +210,15 @@ class Desktop:
             self.bounds.pack_forget()
         available = any(not row["locked"] for row in self.catalog)
         remaining = len(self.pending[self.format.get().lower()])
-        self.resume_button.configure(text=f"이어 저장 ({remaining})" if remaining else "이어 저장")
+        for key, enabled in (
+            ("folder", not self.busy), ("resume", not self.busy and bool(remaining)),
+            ("stop", self.saving and not self.stop.is_set()), ("errors", not self.busy and bool(self.errors)),
+            ("import", not self.busy), ("sync", not self.busy), ("zip", not self.busy), ("update", not self.busy),
+        ):
+            menu, index = self.menu_items[key]
+            menu.entryconfigure(index, state="normal" if enabled else "disabled")
+        menu, index = self.menu_items["resume"]
+        menu.entryconfigure(index, label=f"이어 저장 ({remaining})" if remaining else "이어 저장")
         self.selection.set(f"{len(self.selected)}개 선택")
         for widget, enabled, normal in (
             (self.lookup_button, not self.busy, "normal"),
@@ -208,11 +231,7 @@ class Desktop:
             (self.format_control, not self.busy, "readonly"),
             (self.first, not self.busy, "normal"),
             (self.last, not self.busy, "normal"),
-            (self.path_control, True, "readonly"),
-            (self.browse, not self.busy, "normal"),
             (self.save_button, not self.busy and have_title and (ranged or bool(self.selected)), "normal"),
-            (self.resume_button, not self.busy and bool(remaining), "normal"),
-            (self.stop_button, self.saving and not self.stop.is_set(), "normal"),
             (self.view_button, not self.busy, "normal"),
         ):
             widget.configure(state=normal if enabled else "disabled")
@@ -222,10 +241,6 @@ class Desktop:
             formats = self.downloaded.get(number, [])
             state = "/".join(value.upper() for value in formats) if formats else "접근 제한" if row["locked"] else ""
             self.tree.set(str(number), "state", state)
-        if self.errors and not self.busy:
-            self.details.grid()
-        else:
-            self.details.grid_remove()
 
     def lookup(self):
         if self.busy:
@@ -333,19 +348,47 @@ class Desktop:
             parent=self.root, initialdir=current if current.is_dir() else Path.home()
         )
         if selected:
-            self.folder.set(selected)
-            if self.shelf is not None and self.shelf.window.winfo_exists():
-                self.shelf.window.destroy()
-            if self.preferences is not None:
-                try:
-                    self.preferences.parent.mkdir(parents=True, exist_ok=True)
-                    temp = self.preferences.with_suffix(".tmp")
-                    temp.write_text(json.dumps({"folder": selected}, ensure_ascii=False), encoding="utf-8")
-                    temp.replace(self.preferences)
-                except OSError:
-                    self.status.set("저장 폴더 설정을 기억하지 못했습니다.")
+            self.set_folder(Path(selected))
             if self.title is not None:
                 self.rebind_folder()
+
+    def set_folder(self, folder):
+        self.folder.set(str(folder))
+        self.status.set(str(folder))
+        if self.shelf is not None and self.shelf.window.winfo_exists():
+            self.shelf.window.destroy()
+        if self.preferences is not None:
+            try:
+                self.preferences.parent.mkdir(parents=True, exist_ok=True)
+                temp = self.preferences.with_suffix(".tmp")
+                temp.write_text(json.dumps({"folder": str(folder)}, ensure_ascii=False), encoding="utf-8")
+                temp.replace(self.preferences)
+            except OSError:
+                self.status.set("저장 폴더 설정을 기억하지 못했습니다.")
+
+    def import_database(self):
+        folder = self.library().root
+        selected = filedialog.askopenfilename(parent=self.root, title="DB 불러오기",
+                                               initialdir=folder if folder.is_dir() else Path.home(),
+                                               filetypes=[("웹툰 DB", "*.sqlite3")])
+        if not selected:
+            return
+
+        def opened(library):
+            self.set_folder(library.root)
+            self.title = self.series_folder = None
+            self.catalog = []
+            self.rows.clear()
+            self.tree.delete(*self.tree.get_children())
+            self.selected.clear()
+            self.downloaded = {}
+            self.pending = {"jpg": [], "zip": []}
+            self.page = self.pages = 1
+            self.position.set("—")
+            self.work.configure(text="")
+            self.view()
+
+        self.start(lambda _: Library.from_database(Path(selected)), opened, "DB 불러오는 중…")
 
     def library(self):
         return Library(Path(self.folder.get()).expanduser().resolve())
@@ -436,7 +479,7 @@ class Desktop:
             self.shelf.refresh()
             self.shelf.window.lift()
         else:
-            self.shelf = Shelf(self.root, self.library(), preferred, self.open_reader, self.sync_library)
+            self.shelf = Shelf(self.root, self.library(), preferred, self.open_reader)
 
     def open_reader(self, folder, title, number, preferred):
         try:
@@ -451,9 +494,7 @@ class Desktop:
         if self.shelf is not None and self.shelf.window.winfo_exists():
             self.shelf.refresh()
 
-    def sync_library(self, callback):
-        if self.busy:
-            return False
+    def sync_library(self):
         library = self.library()
         folder = self.series_folder
 
@@ -472,11 +513,78 @@ class Desktop:
             total, state, error = result
             if state is not None:
                 self.downloaded, self.pending = state
-            self.status.set(error or "")
-            callback(total, error)
+            self.refresh_shelf()
+            self.status.set(
+                (f"작품 {total}개 동기화 완료" + (f" · {error}" if error else "")) if total is not None else error
+            )
 
         self.start(synchronize, synchronized, "DB 동기화 중…")
-        return True
+
+    def package_jpgs(self):
+        library = self.library()
+        if not messagebox.askyesno(
+            "ZIP 정리", f"{library.root}\n\n기존 JPG를 회차별 ZIP으로 정리하고 DB에 등록할까요?\n원본 JPG와 기존 ZIP은 그대로 유지됩니다.",
+            parent=self.root,
+        ):
+            return
+        self.errors.clear()
+        self.summary.clear()
+        self.stop.clear()
+        self.progress["value"] = 0
+        self.saving = True
+        folder = self.series_folder
+
+        def package(emit):
+            try:
+                failures = library.package_jpgs(emit)
+                stopped = False
+            except StopExport:
+                failures, stopped = [], True
+            if folder is not None and folder.is_dir():
+                with library.open(folder) as series:
+                    return failures, stopped, series.state()
+            return failures, stopped, None
+
+        def packaged(result):
+            failures, stopped, state = result
+            self.errors.extend(f"{name} · 폴더를 확인하지 못했습니다." for name in failures)
+            if state is not None:
+                self.downloaded, self.pending = state
+            self.refresh_shelf()
+            prefix = "중지됨 · " if stopped else ""
+            self.status.set(f'{prefix}ZIP 생성 {self.summary["saved"]} · 기존 {self.summary["exists"]} · 실패 {len(self.errors)}')
+
+        self.start(package, packaged, "JPG 검색 중…")
+
+    def check_update(self):
+        def checked(release):
+            if release is None:
+                self.status.set(f"현재 버전 {__version__} · 설치할 업데이트가 없습니다.")
+                return
+            if updater.installed_exe() is None:
+                self.status.set(f"{release.tag} 출시")
+                webbrowser.open(f"{updater.RELEASES}/tag/{release.tag}")
+                return
+            if not messagebox.askyesno("업데이트", f"{release.tag}을 설치하고 다시 시작할까요?", parent=self.root):
+                self.status.set(f"{release.tag} 설치 가능")
+                return
+
+            def stage(_):
+                return updater.prepare(release, lambda size, total: self.messages.put(("update", (size, total))))
+
+            def staged(folder):
+                try:
+                    updater.launch_installer(folder, release.digest, self.folder.get() if self.preferences is None else None)
+                except OSError as exc:
+                    updater.cleanup(folder, updater.installed_exe())
+                    self.status.set(f"업데이트를 시작하지 못했습니다. {exc}")
+                    return
+                self.finish_close()
+
+            self.progress["value"] = 0
+            self.start(stage, staged, f"{release.tag} 다운로드 중…")
+
+        self.start(lambda _: updater.check_for_update(), checked, "업데이트 확인 중…")
 
     def show_errors(self):
         latest = self.errors[:10]
@@ -518,6 +626,10 @@ class Desktop:
                     if not self.close_requested and (not self.stop.is_set() or value["type"] in {"saved", "exists", "failed"}):
                         self.show_progress(value)
                     continue
+                if kind == "update":
+                    size, total = value
+                    self.progress["value"] = 100 * size / total
+                    continue
                 if self.close_requested:
                     self.finish_close()
                     return
@@ -525,6 +637,8 @@ class Desktop:
                 self.refresh()
                 if kind == "done":
                     self.finished(value)
+                    if self.closed:
+                        return
                 elif kind == "error":
                     self.sort.set(self.order)
                     self.status.set(value)
@@ -560,6 +674,7 @@ class Desktop:
             self.stop_saving()
 
     def finish_close(self):
+        self.closed = True
         if self.poll_id is not None:
             self.root.after_cancel(self.poll_id)
         if self.shelf is not None and self.shelf.window.winfo_exists():
@@ -582,4 +697,12 @@ def run(output):
             pass
     root = tk.Tk()
     Desktop(root, output, preferences)
+    stage = os.environ.pop(updater.CLEANUP, None)
+    target = updater.installed_exe()
+    if stage and target is not None:
+        def cleanup(attempts=10):
+            if not updater.cleanup(Path(stage), target) and attempts:
+                root.after(1500, lambda: cleanup(attempts - 1))
+
+        root.after(1500, cleanup)
     root.mainloop()

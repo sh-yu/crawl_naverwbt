@@ -58,6 +58,10 @@ def legacy_cli(category):
 
 
 def main():
+    from naverwbt.updater import INSTALL, installer_entry
+
+    if len(sys.argv) == 4 and sys.argv[1] == INSTALL:
+        return installer_entry(*sys.argv[2:])
     parser = argparse.ArgumentParser(description="네이버 웹툰 저장소")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--output", type=Path, help="회차 저장 폴더")
