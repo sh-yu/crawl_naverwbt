@@ -14,6 +14,7 @@ from . import __version__
 from .export import episode_range
 from .library import Library
 from .naver import CrawlError, Naver, parse_source
+from .shelf import Shelf
 from .viewer import Reader
 
 SORTS = {"최신순": "DESC", "첫 회차순": "ASC"}
@@ -35,6 +36,7 @@ class Desktop:
         self.downloaded = {}
         self.pending = {"jpg": [], "zip": []}
         self.reader = None
+        self.shelf = None
         self.rows = {}
         self.selected = set()
         self.page = self.pages = 1
@@ -134,7 +136,7 @@ class Desktop:
         self.clear_selection = ttk.Button(selection, text="선택 해제", width=9, command=self.clear)
         self.clear_selection.pack(side="left", padx=5)
         ttk.Label(selection, textvariable=self.selection).pack(side="left", padx=3)
-        self.view_button = ttk.Button(selection, text="뷰어", command=self.view)
+        self.view_button = ttk.Button(selection, text="보관함", command=self.view)
         self.view_button.pack(side="right")
 
         options = ttk.Frame(content)
@@ -211,7 +213,7 @@ class Desktop:
             (self.save_button, not self.busy and have_title and (ranged or bool(self.selected)), "normal"),
             (self.resume_button, not self.busy and bool(remaining), "normal"),
             (self.stop_button, self.saving and not self.stop.is_set(), "normal"),
-            (self.view_button, not self.busy and bool(self.downloaded), "normal"),
+            (self.view_button, not self.busy, "normal"),
         ):
             widget.configure(state=normal if enabled else "disabled")
         for number, row in self.rows.items():
@@ -332,6 +334,8 @@ class Desktop:
         )
         if selected:
             self.folder.set(selected)
+            if self.shelf is not None and self.shelf.window.winfo_exists():
+                self.shelf.window.destroy()
             if self.preferences is not None:
                 try:
                     self.preferences.parent.mkdir(parents=True, exist_ok=True)
@@ -420,17 +424,59 @@ class Desktop:
                 self.view(int(row))
 
     def view(self, number=None):
-        if self.busy or not self.downloaded or not self.series_folder:
+        if self.busy:
             return
-        if number is None:
-            current = self.tree.focus()
-            number = int(current) if current else None
+        preferred = self.format.get().lower()
+        if number is not None:
+            if self.series_folder is not None and number in self.downloaded:
+                self.open_reader(self.series_folder, self.title["name"], number, preferred)
+            return
+        if self.shelf is not None and self.shelf.window.winfo_exists():
+            self.shelf.preferred = preferred
+            self.shelf.refresh()
+            self.shelf.window.lift()
+        else:
+            self.shelf = Shelf(self.root, self.library(), preferred, self.open_reader, self.sync_library)
+
+    def open_reader(self, folder, title, number, preferred):
         try:
             if self.reader is not None and self.reader.window.winfo_exists():
                 self.reader.close()
-            self.reader = Reader(self.root, self.series_folder, self.title["name"], number, self.format.get().lower())
-        except CrawlError as exc:
+            self.reader = Reader(self.root, folder, title, number, preferred, on_close=self.refresh_shelf)
+        except (CrawlError, OSError) as exc:
             self.status.set(str(exc))
+            messagebox.showerror("뷰어", str(exc), parent=self.root)
+
+    def refresh_shelf(self):
+        if self.shelf is not None and self.shelf.window.winfo_exists():
+            self.shelf.refresh()
+
+    def sync_library(self, callback):
+        if self.busy:
+            return False
+        library = self.library()
+        folder = self.series_folder
+
+        def synchronize(_):
+            try:
+                total, errors = library.sync_saved()
+                warning = f'확인하지 못한 폴더 {len(errors)}개 · {errors[0]}' if errors else None
+                if folder is not None and folder.is_dir():
+                    with library.open(folder) as series:
+                        return total, series.state(), warning
+                return total, None, warning
+            except (CrawlError, OSError) as exc:
+                return None, None, str(exc)
+
+        def synchronized(result):
+            total, state, error = result
+            if state is not None:
+                self.downloaded, self.pending = state
+            self.status.set(error or "")
+            callback(total, error)
+
+        self.start(synchronize, synchronized, "DB 동기화 중…")
+        return True
 
     def show_errors(self):
         latest = self.errors[:10]
@@ -516,6 +562,8 @@ class Desktop:
     def finish_close(self):
         if self.poll_id is not None:
             self.root.after_cancel(self.poll_id)
+        if self.shelf is not None and self.shelf.window.winfo_exists():
+            self.shelf.window.destroy()
         if self.reader is not None and self.reader.window.winfo_exists():
             self.reader.close()
         self.root.destroy()
