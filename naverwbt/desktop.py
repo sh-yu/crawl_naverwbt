@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 from . import __version__
 from . import updater
 from .export import episode_range
-from .account import NaverAccount
+from .account import LoginRequired, NaverAccount
 from .library import Library
 from .naver import CrawlError, Naver, parse_source
 from .shelf import Shelf
@@ -33,8 +33,6 @@ class Desktop:
         self.title = None
         self.preferences = preferences
         self.account = NaverAccount()
-        self.login_cancel = Event()
-        self.connecting = False
         self.catalog = []
         self.series_folder = None
         self.downloaded = {}
@@ -187,12 +185,13 @@ class Desktop:
                         ("sync", "DB 동기화", self.sync_library),
                         ("zip", "JPG를 ZIP으로 정리 후 원본 삭제…", self.package_jpgs))),
             ("네이버", (("connect", "로그인 연결…", self.connect_naver),
-                      ("cancel_login", "연결 취소", self.login_cancel.set),
+                      ("verify_login", "로그인 확인", self.verify_naver),
+                      ("cancel_login", "연결 취소", self.cancel_naver),
                       ("disconnect", "연결 해제", self.disconnect_naver))),
             ("도움말", (("update", "업데이트 확인…", self.check_update),
                      ("history", "GitHub 버전 내역", lambda: webbrowser.open(updater.RELEASES)))),
         ):
-            group = tk.Menu(menu, tearoff=False)
+            group = tk.Menu(menu, tearoff=False, postcommand=self.refresh if heading == "네이버" else None)
             for key, label, action in commands:
                 group.add_command(label=label, command=action)
                 self.menu_items[key] = group, group.index("end")
@@ -219,7 +218,8 @@ class Desktop:
             ("folder", not self.busy), ("resume", not self.busy and bool(remaining)),
             ("stop", self.saving and not self.stop.is_set()), ("errors", not self.busy and bool(self.errors)),
             ("import", not self.busy), ("sync", not self.busy), ("zip", not self.busy), ("update", not self.busy),
-            ("connect", not self.busy), ("cancel_login", self.connecting),
+            ("connect", not self.busy), ("verify_login", not self.busy and self.account.active),
+            ("cancel_login", not self.busy and self.account.awaiting_confirmation),
             ("disconnect", not self.busy and self.account.connected),
         ):
             menu, index = self.menu_items[key]
@@ -267,6 +267,8 @@ class Desktop:
                     naver = Naver(session)
                     title = naver.title(title_id)
                     catalog = naver.catalog(title)
+            except LoginRequired:
+                raise
             except CrawlError:
                 stored = library.cached(title_id)
                 if stored is None:
@@ -567,16 +569,21 @@ class Desktop:
 
     def connect_naver(self):
         if not messagebox.askokcancel("네이버 로그인",
-                                    "전용 Edge 창에서 직접 로그인하세요. 로그인 상태 유지에 체크하면 다음 실행에도 연결할 수 있습니다.\n\n"
-                                    "로그인 후 웹툰 페이지를 확인하고 전용 Edge 창을 닫아 주세요.", parent=self.root):
+                                    "전용 Edge 창에서 직접 로그인하세요. 로그인 후 이 앱의 네이버 → 로그인 확인을 누르세요.\n\n"
+                                    "세션을 유지하려면 Edge 창을 열어 두세요. 창을 최소화해도 됩니다.", parent=self.root):
             return
-        self.login_cancel.clear()
-        self.connecting = True
+        self.start(lambda _: self.account.connect(),
+                   lambda _: self.status.set("Edge에서 로그인한 뒤 네이버 → 로그인 확인을 누르세요."),
+                   "네이버 로그인 창 여는 중…")
 
-        def connected(complete):
-            self.status.set("네이버 세션을 연결했습니다. 작품을 다시 조회해 주세요." if complete else "네이버 연결을 취소했습니다.")
+    def verify_naver(self):
+        self.start(lambda _: self.account.confirm(),
+                   lambda _: self.status.set("네이버 로그인을 확인했습니다. 작품을 다시 조회해 주세요."),
+                   "네이버 로그인 확인 중…")
 
-        self.start(lambda _: self.account.connect(self.login_cancel), connected, "네이버 로그인 창을 닫으면 연결합니다.")
+    def cancel_naver(self):
+        self.start(lambda _: self.account.close(),
+                   lambda _: self.status.set("네이버 로그인 연결을 취소했습니다."), "전용 Edge 닫는 중…")
 
     def disconnect_naver(self):
         self.start(lambda _: self.account.disconnect(),
@@ -660,7 +667,6 @@ class Desktop:
                     self.finish_close()
                     return
                 self.busy = self.saving = False
-                self.connecting = False
                 self.refresh()
                 if kind == "done":
                     self.finished(value)
@@ -704,7 +710,7 @@ class Desktop:
 
     def finish_close(self):
         self.closed = True
-        self.login_cancel.set()
+        self.account.close()
         if self.poll_id is not None:
             self.root.after_cancel(self.poll_id)
         if self.shelf is not None and self.shelf.window.winfo_exists():
