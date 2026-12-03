@@ -174,6 +174,22 @@ class LibraryTests(unittest.TestCase):
         with self.assertRaises(CrawlError):
             Library.from_database(invalid)
 
+    def test_removes_jpg_only_when_the_archive_matches_and_keeps_history(self):
+        folder = self.library.store(TITLE, self.catalog)
+        with self.library.open(folder) as series:
+            series.save(SampleNaver(), TITLE, [1, 3], "jpg", lambda _: None)
+            series.save(SampleNaver(), TITLE, [3], "zip", lambda _: None)
+            series.mark_read(1)
+        events = []
+        self.library.package_jpgs(events.append, remove_originals=True)
+        self.assertFalse((folder / "001-JPG").exists())
+        self.assertTrue((folder / "003-JPG" / "part-001.jpg").is_file())
+        with self.library.open(folder) as series:
+            self.assertEqual(series.state()[0], {1: ["zip"], 3: ["jpg", "zip"]})
+            self.assertEqual(series.last_read()[0], 1)
+        self.assertEqual([e["number"] for e in events if e.get("deleted")], [1])
+        self.assertEqual([e["number"] for e in events if e.get("retained")], [3])
+
 
 class CatalogTests(unittest.TestCase):
     def test_catalog_reads_every_page_and_rejects_an_incomplete_result(self):

@@ -9,11 +9,10 @@ from queue import Empty, Queue
 from threading import Event, Thread
 from tkinter import filedialog, messagebox, ttk
 
-import requests
-
 from . import __version__
 from . import updater
 from .export import episode_range
+from .account import NaverAccount
 from .library import Library
 from .naver import CrawlError, Naver, parse_source
 from .shelf import Shelf
@@ -33,6 +32,9 @@ class Desktop:
         self.root = root
         self.title = None
         self.preferences = preferences
+        self.account = NaverAccount()
+        self.login_cancel = Event()
+        self.connecting = False
         self.catalog = []
         self.series_folder = None
         self.downloaded = {}
@@ -183,7 +185,10 @@ class Desktop:
                     ("errors", "실패 내역", self.show_errors))),
             ("보관함 관리", (("import", "DB 불러오기…", self.import_database),
                         ("sync", "DB 동기화", self.sync_library),
-                        ("zip", "기존 JPG를 ZIP으로 정리…", self.package_jpgs))),
+                        ("zip", "JPG를 ZIP으로 정리 후 원본 삭제…", self.package_jpgs))),
+            ("네이버", (("connect", "로그인 연결…", self.connect_naver),
+                      ("cancel_login", "연결 취소", self.login_cancel.set),
+                      ("disconnect", "연결 해제", self.disconnect_naver))),
             ("도움말", (("update", "업데이트 확인…", self.check_update),
                      ("history", "GitHub 버전 내역", lambda: webbrowser.open(updater.RELEASES)))),
         ):
@@ -214,6 +219,8 @@ class Desktop:
             ("folder", not self.busy), ("resume", not self.busy and bool(remaining)),
             ("stop", self.saving and not self.stop.is_set()), ("errors", not self.busy and bool(self.errors)),
             ("import", not self.busy), ("sync", not self.busy), ("zip", not self.busy), ("update", not self.busy),
+            ("connect", not self.busy), ("cancel_login", self.connecting),
+            ("disconnect", not self.busy and self.account.connected),
         ):
             menu, index = self.menu_items[key]
             menu.entryconfigure(index, state="normal" if enabled else "disabled")
@@ -256,7 +263,7 @@ class Desktop:
         def fetch(_):
             cached = False
             try:
-                with requests.Session() as session:
+                with self.account.session() as session:
                     naver = Naver(session)
                     title = naver.title(title_id)
                     catalog = naver.catalog(title)
@@ -439,7 +446,7 @@ class Desktop:
 
         def download(emit):
             folder = previous_folder or library.store(title, catalog)
-            with library.open(folder) as series, requests.Session() as session:
+            with library.open(folder) as series, self.account.session() as session:
                 stopped = False
                 try:
                     series.save(Naver(session), title, numbers, format_name, emit)
@@ -523,7 +530,8 @@ class Desktop:
     def package_jpgs(self):
         library = self.library()
         if not messagebox.askyesno(
-            "ZIP 정리", f"{library.root}\n\n기존 JPG를 회차별 ZIP으로 정리하고 DB에 등록할까요?\n원본 JPG와 기존 ZIP은 그대로 유지됩니다.",
+            "ZIP 정리 후 원본 삭제",
+            f"{library.root}\n\nZIP을 만든 뒤 JPG와 DB를 검증합니다. 일치한 원본 JPG는 삭제하며 휴지통에 남지 않습니다.\n이 작업을 진행할까요?",
             parent=self.root,
         ):
             return
@@ -536,7 +544,7 @@ class Desktop:
 
         def package(emit):
             try:
-                failures = library.package_jpgs(emit)
+                failures = library.package_jpgs(emit, remove_originals=True)
                 stopped = False
             except StopExport:
                 failures, stopped = [], True
@@ -552,9 +560,27 @@ class Desktop:
                 self.downloaded, self.pending = state
             self.refresh_shelf()
             prefix = "중지됨 · " if stopped else ""
-            self.status.set(f'{prefix}ZIP 생성 {self.summary["saved"]} · 기존 {self.summary["exists"]} · 실패 {len(self.errors)}')
+            self.status.set(f'{prefix}ZIP 생성 {self.summary["saved"]} · JPG 삭제 {self.summary["deleted"]}'
+                            f' · JPG 보존 {self.summary["retained"]} · 실패 {len(self.errors)}')
 
         self.start(package, packaged, "JPG 검색 중…")
+
+    def connect_naver(self):
+        if not messagebox.askokcancel("네이버 로그인",
+                                    "전용 Edge 창에서 직접 로그인하세요. 로그인 상태 유지에 체크하면 다음 실행에도 연결할 수 있습니다.\n\n"
+                                    "로그인 후 웹툰 페이지를 확인하고 전용 Edge 창을 닫아 주세요.", parent=self.root):
+            return
+        self.login_cancel.clear()
+        self.connecting = True
+
+        def connected(complete):
+            self.status.set("네이버 세션을 연결했습니다. 작품을 다시 조회해 주세요." if complete else "네이버 연결을 취소했습니다.")
+
+        self.start(lambda _: self.account.connect(self.login_cancel), connected, "네이버 로그인 창을 닫으면 연결합니다.")
+
+    def disconnect_naver(self):
+        self.start(lambda _: self.account.disconnect(),
+                   lambda _: self.status.set("네이버 세션 연결을 해제했습니다."), "네이버 연결 해제 중…")
 
     def check_update(self):
         def checked(release):
@@ -634,6 +660,7 @@ class Desktop:
                     self.finish_close()
                     return
                 self.busy = self.saving = False
+                self.connecting = False
                 self.refresh()
                 if kind == "done":
                     self.finished(value)
@@ -657,6 +684,8 @@ class Desktop:
             self.progress["value"] = 100 * (index - 1 + fraction * 0.95) / total
         else:
             self.summary[kind] += 1
+            self.summary["deleted"] += int(event.get("deleted", False))
+            self.summary["retained"] += int(event.get("retained", False))
             self.progress["value"] = 100 * index / total
             if kind == "failed":
                 self.errors.append(f'{number}번 회차 — {event["message"]}')
@@ -675,6 +704,7 @@ class Desktop:
 
     def finish_close(self):
         self.closed = True
+        self.login_cancel.set()
         if self.poll_id is not None:
             self.root.after_cancel(self.poll_id)
         if self.shelf is not None and self.shelf.window.winfo_exists():

@@ -95,7 +95,7 @@ class Naver:
                 status = response.status_code
                 response.close()
                 if status in {301, 302, 303, 307, 308, 401, 403}:
-                    raise CrawlError("이 페이지에 접근할 수 없습니다. 네이버에서 공개 상태를 확인해 주세요.")
+                    raise CrawlError("네이버에서 접근을 제한했습니다. 로그인 연결과 회차 이용 권한을 확인해 주세요.")
                 if status in {400, 404}:
                     raise CrawlError("작품 또는 회차를 찾을 수 없습니다. 주소와 번호를 확인해 주세요.")
                 if status == 429:

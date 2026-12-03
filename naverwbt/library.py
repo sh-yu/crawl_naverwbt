@@ -1,10 +1,12 @@
+import hashlib
+import os
 import re
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
-from zipfile import ZIP_STORED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from .export import export_episodes, export_files, title_folder
 from .naver import CrawlError, naver_url
@@ -56,6 +58,18 @@ CREATE TABLE IF NOT EXISTS reader_history (
     opened_at INTEGER NOT NULL
 )
 """
+
+
+def archive_matches_jpgs(archive_path, paths):
+    names = [f"{index:04}.jpg" for index in range(1, len(paths) + 1)]
+    with ZipFile(archive_path) as archive:
+        if archive.namelist() != names:
+            return False
+        for name, path in zip(names, paths):
+            with archive.open(name) as member, path.open("rb") as original:
+                if hashlib.file_digest(member, "sha256").digest() != hashlib.file_digest(original, "sha256").digest():
+                    return False
+    return True
 
 
 @contextmanager
@@ -151,7 +165,7 @@ class Library:
                     indexed.add(title_id)
         return len(indexed), errors
 
-    def package_jpgs(self, emit):
+    def package_jpgs(self, emit, *, remove_originals=False):
         _, failures = self.sync_saved()
         jobs = []
         for work in self.works():
@@ -169,13 +183,14 @@ class Library:
                         staging = Path(temp) / "complete"
                         staging.mkdir()
                         archive_path = staging / "panels.zip"
-                        with ZipFile(archive_path, "w", compression=ZIP_STORED) as archive:
+                        with ZipFile(archive_path, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
                             for i, path in enumerate(item["paths"]):
                                 emit({"type": "progress", "panels": i, "panelTotal": len(item["paths"]), **info})
                                 archive.write(path, f"{i + 1:04}.jpg")
-                        with ZipFile(archive_path) as archive:
-                            if archive.testzip() is not None:
-                                raise CrawlError("ZIP 파일을 검증하지 못했습니다.")
+                        with archive_path.open("r+b") as archive_file:
+                            os.fsync(archive_file.fileno())
+                        if not archive_matches_jpgs(archive_path, item["paths"]):
+                            raise CrawlError("ZIP이 원본 JPG와 일치하지 않습니다.")
                         emit({"type": "progress", "panels": len(item["paths"]), "panelTotal": len(item["paths"]), **info})
                         try:
                             staging.rename(destination)
@@ -183,12 +198,25 @@ class Library:
                         except OSError:
                             if not export_files(destination, "zip"):
                                 raise
+                deleted = False
                 with self.open(folder) as series:
                     series.record({"type": status, "number": number, "path": str(destination)}, "zip")
-            except (CrawlError, OSError) as exc:
+                    if remove_originals:
+                        original = folder / f"{number:03}-JPG"
+                        if original.is_symlink() or any(path.parent != original or path.is_symlink() for path in item["paths"]):
+                            raise CrawlError("원본 JPG 위치를 확인하지 못해 삭제하지 않았습니다.")
+                        emit({"type": "progress", "panels": len(item["paths"]), "panelTotal": len(item["paths"]), **info})
+                        if archive_matches_jpgs(destination / "panels.zip", item["paths"]):
+                            for path in item["paths"]:
+                                path.unlink()
+                            if not any(original.iterdir()):
+                                original.rmdir()
+                            series.remove_jpg(number)
+                            deleted = True
+            except (BadZipFile, CrawlError, OSError) as exc:
                 emit({"type": "failed", "message": f"{folder.name}: {exc}", **info})
             else:
-                emit({"type": status, **info})
+                emit({"type": status, "deleted": deleted, "retained": remove_originals and not deleted, **info})
         return failures
 
     def sync_folder(self, folder, indexed):
@@ -356,6 +384,10 @@ class Series:
                 raise CrawlError("저장한 파일을 DB에 등록하지 못했습니다.")
             self._index(number, format_name, paths)
             self.db.execute("DELETE FROM queue WHERE number = ? AND format = ?", (number, format_name))
+
+    def remove_jpg(self, number):
+        with self.db:
+            self.db.execute("DELETE FROM exports WHERE number = ? AND format = 'jpg'", (number,))
 
     def save(self, naver, title, numbers, format_name, emit):
         with self.db:

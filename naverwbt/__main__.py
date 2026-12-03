@@ -2,9 +2,8 @@ import argparse
 import sys
 from pathlib import Path
 
-import requests
-
 from naverwbt import __version__
+from naverwbt.account import NaverAccount
 from naverwbt.export import FORMATS, episode_range
 from naverwbt.library import Library
 from naverwbt.naver import CrawlError, Naver, parse_source
@@ -31,7 +30,7 @@ def run_cli(source, first, last, output, format_name, category=None):
             label = "저장 완료" if state == "saved" else "이미 저장됨"
             print(f'{label} · {event["path"]}', flush=True)
 
-    with requests.Session() as session:
+    with NaverAccount().session() as session:
         naver = Naver(session)
         title = naver.title(title_id)
         if category and title["category"] != category:
