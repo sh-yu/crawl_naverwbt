@@ -1,14 +1,12 @@
 import argparse
 import sys
-import webbrowser
 from pathlib import Path
 
 import requests
 
-from . import __version__
-from .export import FORMATS, episode_range, export_episodes
-from .naver import CrawlError, Naver, parse_source
-from .server import Workspace
+from naverwbt import __version__
+from naverwbt.export import FORMATS, episode_range, export_episodes
+from naverwbt.naver import CrawlError, Naver, parse_source
 
 
 def run_cli(source, first, last, output, format_name, category=None):
@@ -55,31 +53,21 @@ def legacy_cli(category):
 def main():
     parser = argparse.ArgumentParser(description="네이버 웹툰 저장소")
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("--output", type=Path, default=Path.cwd() / "downloads", help="회차 저장 폴더")
-    parser.add_argument("--port", type=int, default=0, help="로컬 포트 (기본값: 자동)")
-    parser.add_argument("--no-browser", action="store_true", help="브라우저를 자동으로 열지 않음")
+    parser.add_argument("--output", type=Path, help="회차 저장 폴더")
     parser.add_argument("--source", help="화면 없이 저장할 작품 번호 또는 네이버 주소")
     parser.add_argument("--from", dest="first", help="시작 회차 번호")
     parser.add_argument("--to", dest="last", help="끝 회차 번호")
     parser.add_argument("--format", choices=sorted(FORMATS), default="jpg", help="명령줄 저장 형식")
     args = parser.parse_args()
     try:
-        output = args.output.expanduser().resolve()
+        output = args.output.expanduser().resolve() if args.output else None
         if args.source is not None:
-            return run_cli(args.source, args.first, args.last, output, args.format)
+            return run_cli(args.source, args.first, args.last, output or Path.cwd() / "downloads", args.format)
         if args.first is not None or args.last is not None:
             parser.error("--from 및 --to는 --source와 함께 사용해 주세요.")
-        if not 0 <= args.port <= 65535:
-            parser.error("--port는 0~65535 사이여야 합니다.")
-        with Workspace(args.port, output) as server:
-            print(f"웹툰 저장소 {__version__} · {server.origin}", flush=True)
-            print(f"저장 폴더 · {output}", flush=True)
-            if not args.no_browser:
-                webbrowser.open(server.origin)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+        from naverwbt.desktop import run
+
+        run(output or Path.home() / "Downloads" / "Webtoon")
     except (CrawlError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

@@ -5,16 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "crawl-naverwbt"
 version = "2.0.0"
-description = "Local workspace for saving public Naver Webtoon episodes"
+description = "Desktop app for saving public Naver Webtoon episodes"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["beautifulsoup4>=4.15,<5", "Pillow>=13,<14", "requests>=2.34.2,<3"]
+
+[project.optional-dependencies]
+build = ["pyinstaller==6.21.0"]
 
 [project.scripts]
 naverwbt = "naverwbt.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["naverwbt*"]
-
-[tool.setuptools.package-data]
-naverwbt = ["static/*"]
