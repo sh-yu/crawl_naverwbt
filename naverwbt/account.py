@@ -17,7 +17,7 @@ from .naver import BASE, IMAGE_HOSTS, CrawlError
 
 PROFILE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WebtoonArchive" / "NaverProfile"
 LOGIN = "https://nid.naver.com/nidlogin.login?" + urlencode({"url": f"{BASE}/index"})
-ACCOUNT_PAGE = "https://nid.naver.com/user2/help/myInfo?lang=ko"
+LOGIN_STATUS = f"{BASE}/api/login/status"
 WEBTOON_HOST = urlsplit(BASE).netloc
 
 
@@ -26,15 +26,23 @@ class LoginRequired(CrawlError):
 
 
 def check_login(context):
-    with_response = context.request.get(ACCOUNT_PAGE, max_redirects=0, timeout=12_000)
+    response = context.request.get(LOGIN_STATUS, max_redirects=0, timeout=12_000)
     try:
-        status = with_response.status
-        if status in {301, 302, 303, 307, 308, 401}:
-            raise LoginRequired("네이버 로그인 세션을 확인할 수 없습니다. 전용 Edge에서 로그인한 뒤 로그인 확인을 눌러 주세요.")
-        if status != 200:
-            raise CrawlError(f"네이버 로그인 상태 확인에 실패했습니다. (HTTP {status})")
+        if response.status in {301, 302, 303, 307, 308, 401}:
+            raise LoginRequired("전용 Edge에서 네이버웹툰에 로그인한 뒤 다시 확인해 주세요.")
+        if response.status != 200:
+            raise CrawlError(f"네이버웹툰 로그인 상태를 확인하지 못했습니다. (HTTP {response.status})")
+        status = response.json()
+        if not isinstance(status, dict) or type(status.get("login")) is not bool:
+            raise CrawlError("네이버웹툰 로그인 상태 응답을 읽지 못했습니다.")
+        if not status["login"]:
+            if status.get("naverLogin") is True:
+                raise LoginRequired("네이버 로그인은 확인됐습니다. 전용 Edge에서 네이버웹툰의 로그인 상태를 확인해 주세요.")
+            raise LoginRequired("전용 Edge에서 네이버웹툰에 로그인한 뒤 다시 확인해 주세요.")
+    except ValueError as exc:
+        raise CrawlError("네이버웹툰 로그인 상태 응답을 읽지 못했습니다.") from exc
     finally:
-        with_response.dispose()
+        response.dispose()
 
 
 class LiveEdge:
@@ -221,18 +229,17 @@ class NaverAccount:
 
     @contextmanager
     def session(self):
-        if self.awaiting_confirmation:
-            raise LoginRequired("전용 Edge에서 로그인한 뒤 네이버 → 로그인 확인을 눌러 주세요.")
         if self.active and self.verified:
             yield BrowserSession(self.worker.call)
-        elif self.connected:
+            return
+        if self.connected:
             with self.browser(headless=True) as context:
                 try:
                     check_login(context)
-                except LoginRequired as exc:
+                except LoginRequired:
                     self.marker.unlink(missing_ok=True)
-                    raise LoginRequired("네이버 로그인이 풀렸습니다. 로그인 연결을 다시 열고 로그인 확인을 눌러 주세요.") from exc
-                yield BrowserSession(lambda action: action(context))
-        else:
-            with requests.Session() as session:
-                yield session
+                else:
+                    yield BrowserSession(lambda action: action(context))
+                    return
+        with requests.Session() as session:
+            yield session
