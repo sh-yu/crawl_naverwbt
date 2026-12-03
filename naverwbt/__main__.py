@@ -5,7 +5,8 @@ from pathlib import Path
 import requests
 
 from naverwbt import __version__
-from naverwbt.export import FORMATS, episode_range, export_episodes
+from naverwbt.export import FORMATS, episode_range
+from naverwbt.library import Library
 from naverwbt.naver import CrawlError, Naver, parse_source
 
 
@@ -14,7 +15,7 @@ def run_cli(source, first, last, output, format_name, category=None):
     first = first if first is not None else episode
     if first is None:
         raise CrawlError("작품 주소나 번호로 저장하려면 시작 회차(--from)를 지정해 주세요.")
-    numbers = episode_range(first, last if last is not None else first)
+    bounds = episode_range(first, last if last is not None else first)
     failed = False
 
     def report(event):
@@ -35,7 +36,13 @@ def run_cli(source, first, last, output, format_name, category=None):
         title = naver.title(title_id)
         if category and title["category"] != category:
             raise CrawlError("작품 번호와 스크립트의 연재 구분이 일치하지 않습니다.")
-        export_episodes(naver, title, numbers, output, format_name, report)
+        catalog = naver.catalog(title)
+        numbers = [row["no"] for row in catalog if not row["locked"] and row["no"] in bounds]
+        if not numbers:
+            raise CrawlError("지정한 번호 범위에 저장할 공개 회차가 없습니다.")
+        library = Library(output)
+        with library.open(library.store(title, catalog)) as series:
+            series.save(naver, title, numbers, format_name, report)
     return int(failed)
 
 
@@ -67,7 +74,7 @@ def main():
             parser.error("--from 및 --to는 --source와 함께 사용해 주세요.")
         from naverwbt.desktop import run
 
-        run(output or Path.home() / "Downloads" / "Webtoon")
+        run(output)
     except (CrawlError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
