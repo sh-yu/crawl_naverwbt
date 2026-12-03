@@ -98,6 +98,42 @@ class LibraryTests(unittest.TestCase):
         with self.library.open(folder) as series:
             self.assertEqual(series.state(), ({3: ["zip"]}, {"jpg": [], "zip": []}))
 
+    def test_sync_indexes_detached_and_legacy_works_preserving_last_opened_episode(self):
+        folder = self.library.store(TITLE, self.catalog)
+        with self.library.open(folder) as series:
+            series.save(SampleNaver(), TITLE, [1, 3], "jpg", lambda _: None)
+            series.mark_read(3)
+            series.mark_read(1)
+            series.remember(1, 0.42)
+        detached = self.root / "다른 PC에서 복사한 작품"
+        folder.rename(detached)
+        legacy = self.root / "이전 작품 (55)" / "007-JPG"
+        legacy.mkdir(parents=True)
+        with Image.new("RGB", (20, 30)) as sample:
+            sample.save(legacy / "part-001.jpg")
+        broken = self.root / "손상된 DB"
+        broken.mkdir()
+        (broken / "episodes.sqlite3").write_text("not a database", encoding="utf-8")
+
+        self.assertEqual(self.library.sync_saved(), (2, [broken.name]))
+        works = {work["id"]: work for work in self.library.works()}
+        self.assertEqual(works[42]["folder"], detached)
+        self.assertEqual(works[42]["last_read"][0], 1)
+        self.assertEqual(works[55]["name"], "이전 작품")
+        with self.library.open(detached) as series:
+            self.assertEqual(series.position(1), 0.42)
+            self.assertEqual([item["name"] for item in series.readable("jpg")], ["회차 1", "회차 3"])
+        with self.library.open(legacy.parent) as series:
+            self.assertEqual(series.readable("jpg")[0]["number"], 7)
+
+    def test_reader_uses_other_format_if_preferred_file_was_removed(self):
+        folder = self.library.store(TITLE, self.catalog)
+        with self.library.open(folder) as series:
+            for format_name in ("jpg", "zip"):
+                series.save(SampleNaver(), TITLE, [1], format_name, lambda _: None)
+            (folder / "001-JPG" / "part-001.jpg").unlink()
+            self.assertEqual(series.readable("jpg")[0]["format"], "zip")
+
 
 class CatalogTests(unittest.TestCase):
     def test_catalog_reads_every_page_and_rejects_an_incomplete_result(self):

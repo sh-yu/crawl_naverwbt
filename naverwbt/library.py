@@ -46,6 +46,14 @@ CREATE TABLE IF NOT EXISTS reading_progress (
 );
 """
 EXPORT_DIR = re.compile(r"([0-9]{3,10})-(JPG|ZIP)")
+WORK_DIR = re.compile(r"(.+) \(([0-9]{1,10})\)")
+READER_HISTORY = """
+CREATE TABLE IF NOT EXISTS reader_history (
+    position INTEGER PRIMARY KEY CHECK (position = 1),
+    number INTEGER NOT NULL REFERENCES episodes(number),
+    opened_at INTEGER NOT NULL
+)
+"""
 
 
 @contextmanager
@@ -77,6 +85,71 @@ class Library:
                 return db.execute("SELECT * FROM series ORDER BY last_opened DESC LIMIT 1").fetchone()
             return db.execute("SELECT * FROM series WHERE id = ?", (title_id,)).fetchone()
 
+    def works(self):
+        path = self.root / LIBRARY_DB
+        if not path.is_file():
+            return []
+        with database(path, LIBRARY_SCHEMA) as db:
+            rows = db.execute("SELECT id, name, folder FROM series ORDER BY name, id").fetchall()
+        result = []
+        for row in rows:
+            if Path(row["folder"]).name != row["folder"]:
+                continue
+            folder = self.root / row["folder"]
+            if not folder.is_dir() or folder.is_symlink() or not (folder / SERIES_DB).is_file():
+                continue
+            try:
+                with self.open(folder) as series:
+                    if series.db.execute("SELECT 1 FROM exports LIMIT 1").fetchone():
+                        result.append({**dict(row), "folder": folder, "last_read": series.last_read()})
+            except CrawlError:
+                # Other works remain available if one local database is unreadable.
+                continue
+        return result
+
+    def sync_saved(self):
+        indexed = set()
+        errors = []
+        if not self.root.is_dir():
+            return 0, errors
+        for folder in sorted(self.root.iterdir()):
+            if not folder.is_dir() or folder.is_symlink():
+                continue
+            try:
+                title_id = self.sync_folder(folder, indexed)
+            except (CrawlError, OSError):
+                errors.append(folder.name)
+            else:
+                if title_id is not None:
+                    indexed.add(title_id)
+        return len(indexed), errors
+
+    def sync_folder(self, folder, indexed):
+        name_match = WORK_DIR.fullmatch(folder.name)
+        path = folder / SERIES_DB
+        if path.is_symlink():
+            return None
+        if not path.is_file() and (not name_match or not any(
+            part.is_dir() and not part.is_symlink() and EXPORT_DIR.fullmatch(part.name)
+            for part in folder.iterdir()
+        )):
+            return None
+        with self.open(folder) as series:
+            title = series.db.execute("SELECT id, name, category, thumbnail FROM series LIMIT 1").fetchone()
+            if title is None and name_match and int(name_match[2]) > 0:
+                title = (int(name_match[2]), name_match[1], "", None)
+                with series.db:
+                    series.db.execute("INSERT OR IGNORE INTO series VALUES (?, ?, ?, ?)", title)
+            if title is None or title[0] <= 0 or title[0] in indexed:
+                return None
+            known = self.find(title[0])
+            if (known and known["folder"] != folder.name and Path(known["folder"]).name == known["folder"]
+                and (self.root / known["folder"] / SERIES_DB).is_file()):
+                return None
+            series.reconcile()
+        self.register(title, folder, touch=False)
+        return title[0]
+
     def folder_for(self, title):
         known = self.find(title["id"])
         if known and Path(known["folder"]).name == known["folder"]:
@@ -102,19 +175,23 @@ class Library:
         with self.open(folder) as series:
             series.sync(values, catalog)
             series.reconcile()
+        self.register(values, folder)
+        return folder
+
+    def register(self, values, folder, *, touch=True):
         with database(self.root / LIBRARY_DB, LIBRARY_SCHEMA) as db, db:
             db.execute(
                 """INSERT INTO series(id, name, category, thumbnail, folder, last_opened)
                    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
                    name=excluded.name, category=excluded.category, thumbnail=excluded.thumbnail,
-                   folder=excluded.folder, last_opened=excluded.last_opened""",
-                (*values, folder.name, time_ns()),
+                   folder=excluded.folder,
+                   last_opened=CASE WHEN excluded.last_opened=0 THEN series.last_opened ELSE excluded.last_opened END""",
+                (*values, folder.name, time_ns() if touch else 0),
             )
-        return folder
 
     def cached(self, title_id):
         row = self.find(title_id)
-        if not row or Path(row["folder"]).name != row["folder"]:
+        if not row or not row["category"] or Path(row["folder"]).name != row["folder"]:
             return None
         folder = self.root / row["folder"]
         if not (folder / SERIES_DB).is_file() or folder.is_symlink():
@@ -128,6 +205,7 @@ class Library:
     @contextmanager
     def open(folder):
         with database(folder / SERIES_DB, SERIES_SCHEMA) as db:
+            db.execute(READER_HISTORY)
             yield Series(db, folder)
 
 
@@ -227,6 +305,7 @@ class Series:
 
     def readable(self, preferred):
         items = {}
+        root = self.folder.resolve()
         rows = self.db.execute(
             """SELECT e.number, e.name, f.format, f.path
                FROM files f JOIN episodes e ON e.number = f.number
@@ -234,13 +313,29 @@ class Series:
             (preferred,),
         )
         for row in rows:
-            item = items.setdefault(row["number"], {"number": row["number"], "name": row["name"],
-                                                    "format": row["format"], "paths": []})
-            if row["format"] == item["format"]:
-                path = self.folder / row["path"]
-                if path.is_relative_to(self.folder) and ".." not in Path(row["path"]).parts:
-                    item["paths"].append(path)
-        return [item for item in items.values() if item["paths"]]
+            key = row["number"], row["format"]
+            item = items.setdefault(key, {"number": row["number"], "name": row["name"],
+                                          "format": row["format"], "paths": []})
+            item["paths"].append(self.folder / row["path"])
+        readable = {}
+        for item in items.values():
+            if item["number"] not in readable and all(
+                path.is_file() and path.resolve().is_relative_to(root) for path in item["paths"]
+            ):
+                readable[item["number"]] = item
+        return list(readable.values())
+
+    def last_read(self):
+        row = self.db.execute("SELECT number, opened_at FROM reader_history WHERE position = 1").fetchone()
+        return tuple(row) if row else (None, 0)
+
+    def mark_read(self, number):
+        with self.db:
+            self.db.execute(
+                """INSERT INTO reader_history VALUES (1, ?, ?)
+                   ON CONFLICT(position) DO UPDATE SET number=excluded.number, opened_at=excluded.opened_at""",
+                (number, time_ns()),
+            )
 
     def position(self, number):
         row = self.db.execute("SELECT fraction FROM reading_progress WHERE number = ?", (number,)).fetchone()
