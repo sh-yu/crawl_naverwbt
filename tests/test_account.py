@@ -5,7 +5,7 @@ from threading import get_ident
 from time import sleep
 from unittest.mock import Mock, patch
 
-from naverwbt.account import ACCOUNT_PAGE, BrowserSession, LoginRequired, NaverAccount
+from naverwbt.account import LOGIN_STATUS, BrowserSession, LoginRequired, NaverAccount, check_login
 from naverwbt.naver import CrawlError, Naver
 
 
@@ -19,7 +19,7 @@ class AccountTests(unittest.TestCase):
         with TemporaryDirectory() as profile:
             account = NaverAccount(Path(profile))
             account.marker.touch()
-            context.request.get.side_effect = [Mock(status=200), response]
+            context.request.get.side_effect = [Mock(status=200, **{"json.return_value": {"login": True}}), response]
             browser = Mock()
             browser.__enter__ = Mock(return_value=context)
             browser.__exit__ = Mock()
@@ -37,19 +37,25 @@ class AccountTests(unittest.TestCase):
             )
         context.request.get.assert_not_called()
 
-    def test_expired_profile_is_not_reported_as_connected(self):
+    def test_expired_profile_returns_an_anonymous_session_for_public_content(self):
         context = Mock()
-        context.request.get.return_value.status = 302
+        context.request.get.return_value = Mock(status=200, **{"json.return_value": {"naverLogin": False, "login": False}})
         with TemporaryDirectory() as profile:
             account = NaverAccount(Path(profile))
             account.marker.touch()
             browser = Mock()
             browser.__enter__ = Mock(return_value=context)
             browser.__exit__ = Mock(return_value=False)
-            with patch.object(account, "browser", return_value=browser), self.assertRaises(LoginRequired):
-                with account.session():
-                    self.fail("The guest session must not be used as an authenticated session")
+            with patch.object(account, "browser", return_value=browser), account.session() as session:
+                self.assertNotIsInstance(session, BrowserSession)
             self.assertFalse(account.connected)
+
+    def test_naver_login_alone_is_not_webtoon_login(self):
+        context = Mock()
+        context.request.get.return_value = Mock(status=200, **{"json.return_value": {"naverLogin": True, "login": False}})
+        with self.assertRaisesRegex(LoginRequired, "네이버 로그인은 확인"):
+            check_login(context)
+        self.assertEqual(context.request.get.call_args.args[0], LOGIN_STATUS)
 
     def test_live_edge_verifies_before_reusing_the_same_browser(self):
         context = Mock()
@@ -61,8 +67,8 @@ class AccountTests(unittest.TestCase):
 
         def respond(url, **_):
             calls.append((url, get_ident()))
-            if url == ACCOUNT_PAGE:
-                return Mock(status=200 if confirmed else 302)
+            if url == LOGIN_STATUS:
+                return Mock(status=200, **{"json.return_value": {"naverLogin": confirmed, "login": confirmed}})
             return Mock(status=200, headers={}, **{"body.return_value": b'{"webtoonLevelCode":"WEBTOON","titleName":"Example"}'})
 
         context.request.get.side_effect = respond
@@ -76,6 +82,8 @@ class AccountTests(unittest.TestCase):
                     account.connect()
                     self.assertFalse(account.connected)
                     self.assertTrue(account.awaiting_confirmation)
+                    with account.session() as session:
+                        self.assertNotIsInstance(session, BrowserSession)
                     with self.assertRaises(LoginRequired):
                         account.confirm()
                     confirmed = True

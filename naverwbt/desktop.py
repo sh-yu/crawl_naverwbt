@@ -259,6 +259,7 @@ class Desktop:
             return
         order = "첫 회차순" if requested else "최신순"
         library = self.library()
+        was_connected = self.account.connected
 
         def fetch(_):
             cached = False
@@ -296,6 +297,10 @@ class Desktop:
                 self.tree.see(str(requested))
             if cached:
                 self.status.set("오프라인 목록")
+            elif self.account.awaiting_confirmation:
+                self.status.set("공개 회차 조회 완료 · 계정을 사용하려면 네이버 → 로그인 확인을 누르세요.")
+            elif was_connected and not self.account.connected:
+                self.status.set("공개 회차 조회 완료 · 기존 로그인이 만료됐습니다.")
 
         self.start(fetch, opened, "작품 조회 중…")
 
