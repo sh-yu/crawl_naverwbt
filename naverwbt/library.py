@@ -2,7 +2,9 @@ import re
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import time_ns
+from zipfile import ZIP_STORED, ZipFile
 
 from .export import export_episodes, export_files, title_folder
 from .naver import CrawlError, naver_url
@@ -76,6 +78,31 @@ class Library:
     def __init__(self, root):
         self.root = root
 
+    @classmethod
+    def from_database(cls, path):
+        if path.name not in {LIBRARY_DB, SERIES_DB} or not path.is_file() or path.is_symlink():
+            raise CrawlError("library.sqlite3 또는 작품 폴더의 episodes.sqlite3를 선택해 주세요.")
+        root = path.parent if path.name == LIBRARY_DB else path.parent.parent
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                    raise CrawlError("지원되는 웹툰 저장소 DB를 선택해 주세요.")
+                if path.name == LIBRARY_DB:
+                    db.execute("SELECT id, name, category, folder, thumbnail, last_opened FROM series LIMIT 1")
+                else:
+                    db.execute("SELECT number, format, position, path, byte_size FROM files LIMIT 1")
+                    title = db.execute("SELECT id, name, category, thumbnail FROM series LIMIT 1").fetchone()
+                    if not title:
+                        raise CrawlError("작품 정보가 없는 DB입니다.")
+        except sqlite3.Error as exc:
+            raise CrawlError("웹툰 저장소 DB를 읽을 수 없습니다.") from exc
+        library = cls(root)
+        if path.name == SERIES_DB:
+            with library.open(path.parent) as series:
+                series.reconcile()
+            library.register(title, path.parent, touch=False)
+        return library
+
     def find(self, title_id=None):
         path = self.root / LIBRARY_DB
         if not path.is_file():
@@ -123,6 +150,46 @@ class Library:
                 if title_id is not None:
                     indexed.add(title_id)
         return len(indexed), errors
+
+    def package_jpgs(self, emit):
+        _, failures = self.sync_saved()
+        jobs = []
+        for work in self.works():
+            with self.open(work["folder"]) as series:
+                jobs.extend((work["folder"], item) for item in series.readable("jpg") if item["format"] == "jpg")
+        for index, (folder, item) in enumerate(jobs, 1):
+            number = item["number"]
+            info = {"index": index, "total": len(jobs), "number": number}
+            emit({"type": "start", **info})
+            try:
+                destination = folder / f"{number:03}-ZIP"
+                status = "exists"
+                if not export_files(destination, "zip"):
+                    with TemporaryDirectory(prefix=".episode-", dir=folder) as temp:
+                        staging = Path(temp) / "complete"
+                        staging.mkdir()
+                        archive_path = staging / "panels.zip"
+                        with ZipFile(archive_path, "w", compression=ZIP_STORED) as archive:
+                            for i, path in enumerate(item["paths"]):
+                                emit({"type": "progress", "panels": i, "panelTotal": len(item["paths"]), **info})
+                                archive.write(path, f"{i + 1:04}.jpg")
+                        with ZipFile(archive_path) as archive:
+                            if archive.testzip() is not None:
+                                raise CrawlError("ZIP 파일을 검증하지 못했습니다.")
+                        emit({"type": "progress", "panels": len(item["paths"]), "panelTotal": len(item["paths"]), **info})
+                        try:
+                            staging.rename(destination)
+                            status = "saved"
+                        except OSError:
+                            if not export_files(destination, "zip"):
+                                raise
+                with self.open(folder) as series:
+                    series.record({"type": status, "number": number, "path": str(destination)}, "zip")
+            except (CrawlError, OSError) as exc:
+                emit({"type": "failed", "message": f"{folder.name}: {exc}", **info})
+            else:
+                emit({"type": status, **info})
+        return failures
 
     def sync_folder(self, folder, indexed):
         name_match = WORK_DIR.fullmatch(folder.name)

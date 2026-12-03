@@ -21,3 +21,6 @@ include = ["naverwbt*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "naverwbt.__version__"}
+
+[tool.setuptools.package-data]
+naverwbt = ["app.ico"]

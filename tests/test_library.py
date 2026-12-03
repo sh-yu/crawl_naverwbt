@@ -5,6 +5,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 from PIL import Image
 
@@ -133,6 +134,45 @@ class LibraryTests(unittest.TestCase):
                 series.save(SampleNaver(), TITLE, [1], format_name, lambda _: None)
             (folder / "001-JPG" / "part-001.jpg").unlink()
             self.assertEqual(series.readable("jpg")[0]["format"], "zip")
+
+    def test_archive_existing_jpgs_in_order_and_register_both_formats(self):
+        folder = self.library.store(TITLE, self.catalog)
+        with self.library.open(folder) as series:
+            series.save(SampleNaver(), TITLE, [1, 3], "jpg", lambda _: None)
+            series.save(SampleNaver(), TITLE, [3], "zip", lambda _: None)
+        old_zip = folder / "003-ZIP" / "panels.zip"
+        original = old_zip.read_bytes()
+        jpg_dir = folder / "001-JPG"
+        (jpg_dir / "part-002.jpg").write_bytes((jpg_dir / "part-001.jpg").read_bytes())
+        events = []
+        self.assertEqual(self.library.package_jpgs(events.append), [])
+        with ZipFile(folder / "001-ZIP" / "panels.zip") as archive:
+            self.assertEqual(archive.namelist(), ["0001.jpg", "0002.jpg"])
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.read("0002.jpg"), (jpg_dir / "part-002.jpg").read_bytes())
+        self.assertEqual(old_zip.read_bytes(), original)
+        with self.library.open(folder) as series:
+            self.assertEqual(series.state()[0], {1: ["jpg", "zip"], 3: ["jpg", "zip"]})
+        self.assertEqual([e["type"] for e in events if e["type"] in {"saved", "exists"}], ["saved", "exists"])
+
+    def test_loads_library_or_detached_work_database_in_place(self):
+        folder = self.library.store(TITLE, self.catalog)
+        self.assertEqual(Library.from_database(self.root / "library.sqlite3").root, self.root)
+        with self.library.open(folder) as series:
+            series.save(SampleNaver(), TITLE, [1], "jpg", lambda _: None)
+            series.mark_read(1)
+        copied = Path(self.temp.name) / "copied"
+        copied.mkdir()
+        detached = copied / folder.name
+        shutil.copytree(folder, detached)
+        library = Library.from_database(detached / "episodes.sqlite3")
+        self.assertEqual(library.root, copied)
+        self.assertEqual(library.works()[0]["last_read"][0], 1)
+        self.assertTrue((detached / "001-JPG" / "part-001.jpg").is_file())
+        invalid = copied / "unrelated.sqlite3"
+        invalid.touch()
+        with self.assertRaises(CrawlError):
+            Library.from_database(invalid)
 
 
 class CatalogTests(unittest.TestCase):

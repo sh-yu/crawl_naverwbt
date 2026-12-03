@@ -99,7 +99,7 @@ class Reader:
             with Image.open(source) as image:
                 yield image
         else:
-            if source.file_size > 32 * 1024 * 1024:
+            if source.file_size > 64 * 1024 * 1024:
                 raise CrawlError("ZIP에 읽을 수 없는 크기의 패널이 있습니다.")
             with self.archive.open(source) as member, Image.open(member) as image:
                 yield image
