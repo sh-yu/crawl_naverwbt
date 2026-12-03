@@ -1,4 +1,6 @@
+import json
 import logging
+import os
 import tkinter as tk
 from collections import Counter
 from pathlib import Path
@@ -9,10 +11,14 @@ from tkinter import filedialog, messagebox, ttk
 import requests
 
 from . import __version__
-from .export import episode_range, export_episodes
-from .naver import CrawlError, MAX_EPISODES, Naver, parse_source
+from .export import episode_range
+from .library import Library
+from .naver import CrawlError, Naver, parse_source
+from .viewer import Reader
 
 SORTS = {"최신순": "DESC", "첫 회차순": "ASC"}
+PAGE_SIZE = 20
+PREFERENCES = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "WebtoonArchive" / "settings.json"
 
 
 class StopExport(Exception):
@@ -20,9 +26,15 @@ class StopExport(Exception):
 
 
 class Desktop:
-    def __init__(self, root, output):
+    def __init__(self, root, output, preferences=None):
         self.root = root
         self.title = None
+        self.preferences = preferences
+        self.catalog = []
+        self.series_folder = None
+        self.downloaded = {}
+        self.pending = {"jpg": [], "zip": []}
+        self.reader = None
         self.rows = {}
         self.selected = set()
         self.page = self.pages = 1
@@ -54,7 +66,14 @@ class Desktop:
         self.build()
         self.refresh()
         self.source.focus_set()
-        root.after(60, self.poll)
+        self.poll_id = root.after(60, self.poll)
+        try:
+            latest = Library(output).find()
+            if latest:
+                self.source.insert(0, str(latest["id"]))
+                self.source.select_range(0, tk.END)
+        except CrawlError as exc:
+            self.status.set(str(exc))
 
     def build(self):
         content = ttk.Frame(self.root, padding=12)
@@ -105,14 +124,18 @@ class Desktop:
         self.tree.configure(yscrollcommand=scrollbar.set)
         self.tree.bind("<Button-1>", self.on_row_click)
         self.tree.bind("<space>", self.on_row_key)
+        self.tree.bind("<<TreeviewSelect>>", lambda _: self.refresh())
+        self.tree.bind("<Double-1>", self.open_row)
 
         selection = ttk.Frame(content)
         selection.grid(row=3, column=0, sticky="ew", pady=(5, 8))
-        self.page_selection = ttk.Button(selection, text="페이지 선택", width=12, command=self.toggle_page)
-        self.page_selection.pack(side="left")
+        self.all_selection = ttk.Button(selection, text="전체 선택", width=9, command=self.select_all)
+        self.all_selection.pack(side="left")
         self.clear_selection = ttk.Button(selection, text="선택 해제", width=9, command=self.clear)
         self.clear_selection.pack(side="left", padx=5)
         ttk.Label(selection, textvariable=self.selection).pack(side="left", padx=3)
+        self.view_button = ttk.Button(selection, text="뷰어", command=self.view)
+        self.view_button.pack(side="right")
 
         options = ttk.Frame(content)
         options.grid(row=4, column=0, sticky="ew")
@@ -127,6 +150,7 @@ class Desktop:
         self.last = self.bound(self.bounds, "끝")
         self.format_control = ttk.Combobox(options, textvariable=self.format, values=("JPG", "ZIP"), width=5)
         self.format_control.pack(side="right")
+        self.format_control.bind("<<ComboboxSelected>>", lambda _: self.refresh())
         ttk.Label(options, text="형식").pack(side="right", padx=8)
 
         destination = ttk.Frame(content)
@@ -148,6 +172,10 @@ class Desktop:
         ttk.Label(footer, textvariable=self.status, width=1).grid(row=0, column=0, sticky="ew")
         self.details = ttk.Button(footer, text="실패 내역", command=self.show_errors)
         self.details.grid(row=0, column=2, padx=(6, 0))
+        self.resume_button = ttk.Button(footer, text="이어 저장", command=lambda: self.save(resume=True))
+        self.resume_button.grid(row=0, column=3, padx=(6, 0))
+        self.stop_button = ttk.Button(footer, text="저장 중지", command=self.stop_saving)
+        self.stop_button.grid(row=0, column=4, padx=(6, 0))
 
     @staticmethod
     def bound(parent, text):
@@ -163,28 +191,35 @@ class Desktop:
             self.bounds.pack(side="left")
         else:
             self.bounds.pack_forget()
-        available = {number for number, row in self.rows.items() if not row["locked"]}
-        self.page_selection.configure(text="페이지 해제" if available and available <= self.selected else "페이지 선택")
+        available = any(not row["locked"] for row in self.catalog)
+        remaining = len(self.pending[self.format.get().lower()])
+        self.resume_button.configure(text=f"이어 저장 ({remaining})" if remaining else "이어 저장")
         self.selection.set(f"{len(self.selected)}개 선택")
         for widget, enabled, normal in (
             (self.lookup_button, not self.busy, "normal"),
             (self.previous, not self.busy and self.page > 1, "normal"),
             (self.next, not self.busy and self.page < self.pages, "normal"),
-            (self.page_selection, not self.busy and bool(available), "normal"),
+            (self.all_selection, not self.busy and available, "normal"),
             (self.clear_selection, not self.busy and bool(self.selected), "normal"),
             (self.order_control, not self.busy and have_title, "readonly"),
             (self.mode_control, not self.busy, "readonly"),
             (self.format_control, not self.busy, "readonly"),
             (self.first, not self.busy, "normal"),
             (self.last, not self.busy, "normal"),
-            (self.path_control, not self.busy, "normal"),
+            (self.path_control, True, "readonly"),
             (self.browse, not self.busy, "normal"),
             (self.save_button, not self.busy and have_title and (ranged or bool(self.selected)), "normal"),
+            (self.resume_button, not self.busy and bool(remaining), "normal"),
+            (self.stop_button, self.saving and not self.stop.is_set(), "normal"),
+            (self.view_button, not self.busy and bool(self.downloaded), "normal"),
         ):
             widget.configure(state=normal if enabled else "disabled")
         for number, row in self.rows.items():
             check = "—" if row["locked"] else "☑" if number in self.selected else "☐"
             self.tree.set(str(number), "checked", check)
+            formats = self.downloaded.get(number, [])
+            state = "/".join(value.upper() for value in formats) if formats else "접근 제한" if row["locked"] else ""
+            self.tree.set(str(number), "state", state)
         if self.errors and not self.busy:
             self.details.grid()
         else:
@@ -199,45 +234,56 @@ class Desktop:
             self.status.set(str(exc))
             return
         order = "첫 회차순" if requested else "최신순"
+        library = self.library()
 
         def fetch(_):
-            with requests.Session() as session:
-                naver = Naver(session)
-                title = naver.title(title_id)
-                return title, naver.episodes(title, 1, SORTS[order])
+            cached = False
+            try:
+                with requests.Session() as session:
+                    naver = Naver(session)
+                    title = naver.title(title_id)
+                    catalog = naver.catalog(title)
+            except CrawlError:
+                stored = library.cached(title_id)
+                if stored is None:
+                    raise
+                title, catalog, folder = stored
+                cached = True
+            else:
+                folder = library.store(title, catalog)
+            with library.open(folder) as series:
+                if cached:
+                    series.reconcile()
+                return title, catalog, folder, series.state(), cached
 
         def opened(result):
-            self.title, data = result
-            self.selected = {requested} if requested else set()
+            self.title, self.catalog, self.series_folder, state, cached = result
+            self.downloaded, self.pending = state
+            self.selected = {row["no"] for row in self.catalog if row["no"] == requested and not row["locked"]}
             self.mode.set("선택 회차")
             self.first.delete(0, tk.END)
             self.last.delete(0, tk.END)
-            self.show_page(data, order)
+            self.sort.set(order)
+            page = next((i // PAGE_SIZE + 1 for i, row in enumerate(self.catalog) if row["no"] == requested), 1)
+            self.load_page(page)
             if requested in self.rows:
                 self.tree.see(str(requested))
+            if cached:
+                self.status.set("오프라인 목록")
 
         self.start(fetch, opened, "작품 조회 중…")
 
     def load_page(self, page):
-        if self.busy or not self.title or not 1 <= page <= self.pages:
+        if self.busy or not self.title:
             return
-        order = self.sort.get()
-        title = self.title
-
-        def fetch(_):
-            with requests.Session() as session:
-                return Naver(session).episodes(title, page, SORTS[order])
-
-        self.start(fetch, lambda data: self.show_page(data, order), "회차 조회 중…")
-
-    def show_page(self, data, order):
-        self.page, self.pages = data["page"], data["pages"]
-        self.order = order
-        self.sort.set(order)
+        self.pages = max(1, (len(self.catalog) + PAGE_SIZE - 1) // PAGE_SIZE)
+        self.page = min(self.pages, max(1, page))
+        self.order = self.sort.get()
+        rows = self.catalog if self.order == "첫 회차순" else self.catalog[::-1]
+        start = (self.page - 1) * PAGE_SIZE
         self.position.set(f"{self.page} / {self.pages}")
-        self.work.configure(text=f'{self.title["name"]}  ·  {data["total"]:,}개')
-        self.rows = {row["no"]: row for row in data["episodes"]}
-        self.selected.difference_update(number for number, row in self.rows.items() if row["locked"])
+        self.work.configure(text=f'{self.title["name"]}  ·  {len(self.catalog):,}개')
+        self.rows = {row["no"]: row for row in rows[start:start + PAGE_SIZE]}
         self.tree.delete(*self.tree.get_children())
         for number, row in self.rows.items():
             self.tree.insert(
@@ -245,6 +291,7 @@ class Desktop:
                 values=("", number, row["name"], row["date"], "접근 제한" if row["locked"] else ""),
             )
         self.status.set("" if self.rows else "표시할 회차가 없습니다.")
+        self.refresh()
 
     def on_row_click(self, event):
         if self.tree.identify_region(event.x, event.y) == "cell" and self.tree.identify_column(event.x) == "#1":
@@ -264,17 +311,12 @@ class Desktop:
 
     def toggle(self, number):
         if not self.busy and not self.rows[number]["locked"]:
-            self.change_selection({number})
+            self.selected.symmetric_difference_update({number})
+            self.refresh()
 
-    def toggle_page(self):
-        self.change_selection({number for number, row in self.rows.items() if not row["locked"]})
-
-    def change_selection(self, numbers):
-        updated = self.selected - numbers if numbers <= self.selected else self.selected | numbers
-        if len(updated) > MAX_EPISODES:
-            self.status.set(f"한 번에 최대 {MAX_EPISODES}개까지 선택할 수 있습니다.")
-            return
-        self.selected = updated
+    def select_all(self):
+        self.selected = {row["no"] for row in self.catalog if not row["locked"]}
+        self.mode.set("선택 회차")
         self.status.set("")
         self.refresh()
 
@@ -290,25 +332,58 @@ class Desktop:
         )
         if selected:
             self.folder.set(selected)
+            if self.preferences is not None:
+                try:
+                    self.preferences.parent.mkdir(parents=True, exist_ok=True)
+                    temp = self.preferences.with_suffix(".tmp")
+                    temp.write_text(json.dumps({"folder": selected}, ensure_ascii=False), encoding="utf-8")
+                    temp.replace(self.preferences)
+                except OSError:
+                    self.status.set("저장 폴더 설정을 기억하지 못했습니다.")
+            if self.title is not None:
+                self.rebind_folder()
 
-    def save(self):
+    def library(self):
+        return Library(Path(self.folder.get()).expanduser().resolve())
+
+    def rebind_folder(self):
+        library, title, catalog = self.library(), self.title, self.catalog
+        self.series_folder = None
+        self.downloaded = {}
+        self.pending = {"jpg": [], "zip": []}
+
+        def bind(_):
+            folder = library.store(title, catalog)
+            with library.open(folder) as series:
+                return folder, series.state()
+
+        def bound(result):
+            self.series_folder, state = result
+            self.downloaded, self.pending = state
+            self.status.set("")
+
+        self.start(bind, bound, "저장 폴더 확인 중…")
+
+    def save(self, *, resume=False):
         if self.busy or not self.title:
             return
+        format_name = self.format.get().lower()
         try:
-            numbers = (episode_range(self.first.get(), self.last.get())
-                       if self.mode.get() == "번호 범위" else sorted(self.selected))
-            folder = self.folder.get().strip()
-            if not folder:
-                raise CrawlError("저장 폴더를 지정해 주세요.")
-            output = Path(folder).expanduser().resolve()
-            output.mkdir(parents=True, exist_ok=True)
+            if resume:
+                numbers = self.pending[format_name]
+            elif self.mode.get() == "번호 범위":
+                bounds = episode_range(self.first.get(), self.last.get())
+                numbers = [row["no"] for row in self.catalog if not row["locked"] and row["no"] in bounds]
+            else:
+                numbers = sorted(self.selected)
         except (CrawlError, OSError, ValueError) as exc:
             self.status.set(str(exc))
             return
         if not numbers:
+            self.status.set("저장할 공개 회차가 없습니다.")
             return
-        title = self.title
-        format_name = self.format.get().lower()
+        title, catalog = self.title, self.catalog
+        library, previous_folder = self.library(), self.series_folder
         self.errors.clear()
         self.summary.clear()
         self.stop.clear()
@@ -316,13 +391,46 @@ class Desktop:
         self.saving = True
 
         def download(emit):
-            with requests.Session() as session:
-                export_episodes(Naver(session), title, numbers, output, format_name, emit)
+            folder = previous_folder or library.store(title, catalog)
+            with library.open(folder) as series, requests.Session() as session:
+                stopped = False
+                try:
+                    series.save(Naver(session), title, numbers, format_name, emit)
+                except StopExport:
+                    stopped = True
+                return folder, series.state(), stopped
 
         self.start(download, self.saved, "저장 준비 중…")
 
-    def saved(self, _result):
-        self.status.set(f'저장 {self.summary["saved"]}  ·  기존 {self.summary["exists"]}  ·  실패 {self.summary["failed"]}')
+    def saved(self, result):
+        self.series_folder, state, stopped = result
+        self.downloaded, self.pending = state
+        prefix = "중지됨  ·  " if stopped else ""
+        self.status.set(f'{prefix}저장 {self.summary["saved"]}  ·  기존 {self.summary["exists"]}  ·  실패 {self.summary["failed"]}')
+
+    def stop_saving(self):
+        self.stop.set()
+        self.status.set("저장 중지 중…")
+        self.refresh()
+
+    def open_row(self, event):
+        if self.tree.identify_column(event.x) != "#1":
+            row = self.tree.identify_row(event.y)
+            if row and int(row) in self.downloaded:
+                self.view(int(row))
+
+    def view(self, number=None):
+        if self.busy or not self.downloaded or not self.series_folder:
+            return
+        if number is None:
+            current = self.tree.focus()
+            number = int(current) if current else None
+        try:
+            if self.reader is not None and self.reader.window.winfo_exists():
+                self.reader.close()
+            self.reader = Reader(self.root, self.series_folder, self.title["name"], number, self.format.get().lower())
+        except CrawlError as exc:
+            self.status.set(str(exc))
 
     def show_errors(self):
         latest = self.errors[:10]
@@ -338,7 +446,7 @@ class Desktop:
         self.refresh()
 
         def emit(event):
-            if self.stop.is_set():
+            if self.stop.is_set() and event["type"] in {"start", "progress"}:
                 raise StopExport()
             self.messages.put(("progress", event))
 
@@ -356,15 +464,16 @@ class Desktop:
         Thread(target=work, daemon=True).start()
 
     def poll(self):
+        self.poll_id = None
         try:
             while True:
                 kind, value = self.messages.get_nowait()
                 if kind == "progress":
-                    if not self.close_requested:
+                    if not self.close_requested and (not self.stop.is_set() or value["type"] in {"saved", "exists", "failed"}):
                         self.show_progress(value)
                     continue
                 if self.close_requested:
-                    self.root.destroy()
+                    self.finish_close()
                     return
                 self.busy = self.saving = False
                 self.refresh()
@@ -375,7 +484,7 @@ class Desktop:
                     self.status.set(value)
                 self.refresh()
         except Empty:
-            self.root.after(60, self.poll)
+            self.poll_id = self.root.after(60, self.poll)
 
     def show_progress(self, event):
         kind = event["type"]
@@ -394,19 +503,35 @@ class Desktop:
 
     def close(self):
         if not self.saving:
-            self.root.destroy()
+            self.finish_close()
         elif not self.close_requested and messagebox.askyesno(
             "종료", "진행 중인 저장을 중단하고 닫을까요?", parent=self.root
         ):
             if not self.saving:
-                self.root.destroy()
+                self.finish_close()
                 return
             self.close_requested = True
-            self.stop.set()
-            self.status.set("저장을 중단하는 중…")
+            self.stop_saving()
+
+    def finish_close(self):
+        if self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
+        if self.reader is not None and self.reader.window.winfo_exists():
+            self.reader.close()
+        self.root.destroy()
 
 
 def run(output):
+    preferences = None
+    if output is None:
+        preferences = PREFERENCES
+        output = Path.home() / "Downloads" / "Webtoon"
+        try:
+            stored = json.loads(preferences.read_text(encoding="utf-8"))
+            if isinstance(stored, dict) and isinstance(stored.get("folder"), str) and stored["folder"]:
+                output = Path(stored["folder"])
+        except (OSError, ValueError):
+            pass
     root = tk.Tk()
-    Desktop(root, output)
+    Desktop(root, output, preferences)
     root.mainloop()

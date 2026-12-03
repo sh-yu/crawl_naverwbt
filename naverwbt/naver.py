@@ -7,7 +7,6 @@ from bs4 import BeautifulSoup
 BASE = "https://comic.naver.com"
 CATEGORIES = {"WEBTOON": "webtoon", "BEST_CHALLENGE": "bestChallenge", "CHALLENGE": "challenge"}
 IMAGE_HOSTS = {"image-comic.pstatic.net", "shared-comic.pstatic.net"}
-MAX_EPISODES = 50
 
 
 class CrawlError(Exception):
@@ -154,6 +153,18 @@ class Naver:
                 for row in data.get("articleList") or []
             ],
         }
+
+    def catalog(self, title):
+        first = self.episodes(title, 1, "ASC")
+        rows = {row["no"]: row for row in first["episodes"]}
+        for page in range(2, first["pages"] + 1):
+            result = self.episodes(title, page, "ASC")
+            if result["page"] != page or result["total"] != first["total"]:
+                raise CrawlError("조회 중 회차 목록이 바뀌었습니다. 다시 조회해 주세요.")
+            rows.update((row["no"], row) for row in result["episodes"])
+        if len(rows) != first["total"]:
+            raise CrawlError("전체 회차를 확인하지 못했습니다. 다시 조회해 주세요.")
+        return [rows[number] for number in sorted(rows)]
 
     def panels(self, title, episode):
         url = naver_url(title["category"], title["id"], episode)

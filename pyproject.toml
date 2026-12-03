@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crawl-naverwbt"
-version = "2.0.0"
+dynamic = ["version"]
 description = "Desktop app for saving public Naver Webtoon episodes"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,3 +18,6 @@ naverwbt = "naverwbt.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["naverwbt*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "naverwbt.__version__"}

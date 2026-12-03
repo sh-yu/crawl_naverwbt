@@ -6,7 +6,7 @@ from zipfile import ZIP_STORED, ZipFile
 
 from PIL import Image, UnidentifiedImageError
 
-from .naver import CrawlError, MAX_EPISODES, positive
+from .naver import CrawlError, positive
 
 FORMATS = {"jpg", "zip"}
 JPEG_MAX_HEIGHT = 32_000
@@ -15,17 +15,17 @@ EXTENSIONS = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "AVIF":
 
 
 def episode_numbers(values):
-    if not isinstance(values, list) or not 1 <= len(values) <= MAX_EPISODES:
-        raise CrawlError(f"한 번에 1~{MAX_EPISODES}개 회차를 선택해 주세요.")
+    if not isinstance(values, list) or not values:
+        raise CrawlError("회차를 한 개 이상 선택해 주세요.")
     return sorted({positive(value, "회차 번호") for value in values})
 
 
 def episode_range(first, last):
     first = positive(first, "시작 회차")
     last = positive(last, "끝 회차")
-    if not 0 <= last - first < MAX_EPISODES:
-        raise CrawlError(f"시작과 끝 번호를 확인해 주세요. 한 번에 최대 {MAX_EPISODES}개까지 저장합니다.")
-    return list(range(first, last + 1))
+    if first > last:
+        raise CrawlError("끝 회차 번호는 시작 번호 이상이어야 합니다.")
+    return range(first, last + 1)
 
 
 def jpg_files(panels, target):
@@ -59,12 +59,29 @@ def jpg_files(panels, target):
                             )
 
 
-def save_episode(naver, title, number, output, format_name, progress):
+def title_folder(output, title):
     safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", title["name"]).strip(" .")[:65]
-    parent = output / f'{safe_title or "Webtoon"} ({title["id"]})'
+    return output / f'{safe_title or "Webtoon"} ({title["id"]})'
+
+
+def export_files(folder, format_name):
+    if format_name == "zip":
+        files = [folder / "panels.zip"]
+    else:
+        files = sorted(folder.glob("part-*.jpg"), key=lambda path: int(path.stem[5:])
+                       if path.stem[5:].isdigit() else 0)
+        if any(path.name != f"part-{index:03}.jpg" for index, path in enumerate(files, 1)):
+            return []
+    return files if all(path.is_file() and path.stat().st_size > 0 for path in files) else []
+
+
+def save_episode(naver, title, number, output, format_name, progress, *, series_folder=None):
+    parent = series_folder if series_folder is not None else title_folder(output, title)
     destination = parent / f"{number:03}-{format_name.upper()}"
     if destination.is_dir():
-        return "exists", destination
+        if export_files(destination, format_name):
+            return "exists", destination
+        raise CrawlError("같은 이름의 회차 폴더에 완성된 파일이 없습니다. 기존 폴더를 확인해 주세요.")
     referer, urls = naver.panels(title, number)
     parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".episode-", dir=parent) as staging:
@@ -93,16 +110,17 @@ def save_episode(naver, title, number, output, format_name, progress):
                     zipped.write(path, f"{path.name}.{extension}")
         else:
             jpg_files(panels, finished)
+        progress(len(urls), len(urls))
         try:
             finished.rename(destination)
         except OSError:
-            if destination.is_dir():
+            if export_files(destination, format_name):
                 return "exists", destination
             raise
     return "saved", destination
 
 
-def export_episodes(naver, title, numbers, output, format_name, emit):
+def export_episodes(naver, title, numbers, output, format_name, emit, *, series_folder=None):
     for index, number in enumerate(numbers, 1):
         activity = {"number": number, "index": index, "total": len(numbers)}
         emit({"type": "start", **activity})
@@ -111,7 +129,7 @@ def export_episodes(naver, title, numbers, output, format_name, emit):
             emit({"type": "progress", "panels": panels_done, "panelTotal": panels_total, **activity})
 
         try:
-            status, path = save_episode(naver, title, number, output, format_name, progress)
+            status, path = save_episode(naver, title, number, output, format_name, progress, series_folder=series_folder)
         except CrawlError as exc:
             emit({"type": "failed", "message": str(exc), **activity})
         except (OSError, ValueError, Image.DecompressionBombError):

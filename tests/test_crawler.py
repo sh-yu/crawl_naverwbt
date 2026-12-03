@@ -28,8 +28,9 @@ class SourceTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(CrawlError):
                 parse_source(value)
         self.assertEqual(episode_numbers([7, "2", 7]), [2, 7])
-        self.assertEqual(episode_range(2, 4), [2, 3, 4])
-        for values in [(5, 2), (1, 51), (True, 4)]:
+        self.assertEqual(list(episode_range(2, 4)), [2, 3, 4])
+        self.assertEqual(len(episode_range(1, 514)), 514)
+        for values in [(5, 2), (True, 4)]:
             with self.subTest(values=values), self.assertRaises(CrawlError):
                 episode_range(*values)
 
